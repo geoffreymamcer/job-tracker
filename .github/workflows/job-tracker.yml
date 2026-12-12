@@ -1,0 +1,70 @@
+name: Job tracker
+
+on:
+  schedule:
+    - cron: "0 0,12 * * *"   # every 12 hours: 8 AM and 8 PM Philippine time
+  workflow_dispatch:          # "Run Manually" button in the Actions tab
+    inputs:
+      dry_run:
+        description: "Dry run (print matches, send nothing)"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write   # to commit data/jobs.db back so dedup survives between runs
+
+concurrency:
+  group: job-tracker
+  cancel-in-progress: false
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - run: pip install -r requirements.txt
+
+      - name: Write Google service account key
+        env:
+          GOOGLE_SERVICE_ACCOUNT_JSON: ${{ secrets.GOOGLE_SERVICE_ACCOUNT_JSON }}
+        if: env.GOOGLE_SERVICE_ACCOUNT_JSON != ''
+        run: printf '%s' "$GOOGLE_SERVICE_ACCOUNT_JSON" > "$RUNNER_TEMP/sa.json"
+
+      - name: Run tracker
+        env:
+          SERPER_API_KEY: ${{ secrets.SERPER_API_KEY }}
+          SMTP_USER: ${{ secrets.SMTP_USER }}
+          SMTP_PASSWORD: ${{ secrets.SMTP_PASSWORD }}
+          EMAIL_TO: ${{ secrets.EMAIL_TO }}
+          GOOGLE_SHEET_ID: ${{ secrets.GOOGLE_SHEET_ID }}
+          GOOGLE_SERVICE_ACCOUNT_FILE: ${{ secrets.GOOGLE_SERVICE_ACCOUNT_JSON != '' && format('{0}/sa.json', runner.temp) || '' }}
+          # Optional tuning, set as repository variables (Settings > Secrets and variables > Actions > Variables)
+          JOB_KEYWORDS: ${{ vars.JOB_KEYWORDS }}
+          MIN_SCORE: ${{ vars.MIN_SCORE }}
+          MAX_AGE_DAYS: ${{ vars.MAX_AGE_DAYS }}
+        run: |
+          # empty vars would override the defaults, so drop them
+          for v in JOB_KEYWORDS MIN_SCORE MAX_AGE_DAYS GOOGLE_SERVICE_ACCOUNT_FILE; do
+            [ -z "${!v}" ] && unset $v
+          done
+          python -m job_tracker ${{ inputs.dry_run && '--dry-run' || '' }}
+
+      - name: Save seen-jobs database
+        if: ${{ !inputs.dry_run }}
+        run: |
+          git config user.name "job-tracker-bot"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -f data/jobs.db
+          git diff --cached --quiet || git commit -m "Update seen jobs [skip ci]"
+          git push
+
+      - name: Test suite
+        if: ${{ inputs.dry_run }}
+        run: pip install pytest && python -m pytest tests -q
